@@ -355,6 +355,10 @@ struct QsaRowsScratch {
   float *pend = nullptr;  // [rows_max][hq][kQsaPairWords]
   QsaPairMail pair{};
   int pair_parity = 0;
+  // Rows whose output somebody reads: [out_from, m) (a multiple of kQsaRowsBatch, or m = none). Every row's K / V and index keys
+  // go to the cache; the rows before out_from launch no select, no attention and no out projection, and `out` keeps what it held
+  // there. One card, one member. The rows from out_from on are the same bits.
+  int out_from = 0;
 };
 // PF_FUSED: one member of a fused group: its rows [rel, rel + m) of the call, its first slice record (words, word_stride
 // as qsa_rows') and its first position. A group's members are contiguous, in the cache, and each ends within kQsaTopBlocks

@@ -1647,6 +1647,25 @@ const char *brief_of(std::string_view key) {
        "\n"
        "Takes: nothing measurable.\n"
        "Output: the same."},
+      {"XEN_PF_SKIP_TAIL",
+       "qwen38 on one card: on prompt rows whose output nobody reads, the last layer stores its K / V and index keys and stops there.\n"
+       "\n"
+       "`empty` / `1`  on (the default)\n"
+       "`0`  every row runs the whole last layer\n"
+       "\n"
+       "Gives: + prompt reading speed.\n"
+       "Takes: nothing.\n"
+       "Output: the same."},
+      {"XEN_PF_HC_PART",
+       "qwen38: rows per part of the prompt path's residual mixer, so the normed rows are still in the card's cache when the next GEMM reads them.\n"
+       "\n"
+       "`empty`  512 on one card and on an integrated GPU, one call elsewhere (the default)\n"
+       "`0`  one call\n"
+       "`N`  parts of N rows\n"
+       "\n"
+       "Gives: + prompt reading speed.\n"
+       "Takes: nothing.\n"
+       "Output: the same."},
       {"XEN_PF_DFLASH_CTX",
        "qwen38 with a DFlash 2 drafter: controls the drafter's prompt-context pass at the end of prefill chunks (bit mask 0..3).\n"
        "\n"
@@ -2998,6 +3017,22 @@ std::vector<Spec> schema() {
     auto &s = add("XEN_STEP_TIMERS", "Speculative step host timeline log", dg, Kind::Bool);
     s.diag = true;
     s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_PF_SKIP_TAIL", "Last layer skips unread prompt rows", dg, Kind::Choice);
+    s.diag = true;
+    s.scope = Scope::Qwen38;
+    s.choices = {"", "0", "1"};
+    s.names = {{"", "on (default)"}, {"0", "off"}, {"1", "on"}};
+  }
+  {
+    auto &s = add("XEN_PF_HC_PART", "Prompt residual mixer rows per part", dg, Kind::Int);
+    s.diag = true;
+    s.scope = Scope::Qwen38;
+    s.lo = 0;
+    s.hi = 8192;
+    s.allow_empty = true;
+    s.unit = "rows";
   }
   {
     auto &s = add("XEN_PF_DFLASH_CTX", "DFlash prompt context pass mode", dg, Kind::Choice);

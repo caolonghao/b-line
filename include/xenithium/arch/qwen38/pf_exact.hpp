@@ -237,6 +237,17 @@ inline bool pf_dfctx_keep(const PfDfCtx &x, int32_t next_after) { return x.after
 // its prompt (all_last == true).
 inline bool pf_dfctx_keep_merged(const PfDfCtx &x, bool all_last) { return x.after && all_last; }
 
+// ---- the last layer on prompt rows nobody reads (XEN_PF_SKIP_TAIL, on by default; 0 = off) ----
+// A prompt call leaves behind the layers' states, the drafter's features and, for the call that ends its prompt, one row to
+// pick from. The last layer's output is read for that row alone (its head takes the call's last 4-row slice). So the layer
+// stores every row's K / V / index keys and runs its attention, its MLP mixer and its MoE from the row returned here on:
+// m = none (more prompt follows, next_after >= 0), else a 64-row batch's first row that leaves the tail >= kPfTailRows rows.
+inline constexpr int kPfTailRows = 64, kPfTailBatch = 64, kPfTailMinRows = 256;
+inline int pf_tail_first_row(bool on, int m, int32_t next_after) {
+  if (!on || m < kPfTailMinRows) return 0;
+  return next_after >= 0 ? m : (m - kPfTailRows) / kPfTailBatch * kPfTailBatch;
+}
+
 // ---- TP4 prefill owner-lane cap (XEN_PF_LANES_MAX=0..4) ----
 //
 // In TP4 prefill (pf_lane_count), chunks of >= 128 rows split by owner into 1 (< 640 rows), 2 (< 2048 rows), or 4

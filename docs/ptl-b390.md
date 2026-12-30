@@ -12,7 +12,7 @@ Ultra 7 366H, Arc B390 (12 Xe3 cores, 96 CUs, 2.5 GHz), integrated, sharing the 
 | --- | --- | --- |
 | Free memory | sysman reads the card's VRAM | there is no device-local memory; budgets come from `/proc/meminfo` MemAvailable (at most Level Zero's total, less what the server holds) less `XEN_IGPU_MARGIN_GIB` (default 4.0) |
 | Decode dense matrices | `streamed` hint (past L2), +2 % on B70 | matrices over 4 MiB keep the default hint: `streamed` reads them at 60-80 % of the 113.5 GB/s read ceiling, through L2 at 96-99 % |
-| Prefill HC mixer | one call per chunk | 512-row parts (`hc_mixer_rows_part`, the same bits) so the normed rows stay in cache; `XEN_PF_HC_PART=<rows>` overrides, 0 = one call |
+| Prefill HC mixer | one call per chunk | 512-row parts (`hc_mixer_rows_part`, the same bits) so the normed rows stay in cache; `XEN_PF_HC_PART=<rows>` overrides, 0 = one call (one discrete card takes 512-row parts too) |
 
 None of these change a value: the integrated path gives the same tokens and logprobs as the same build would with the
 discrete card's choices.
