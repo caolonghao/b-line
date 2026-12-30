@@ -45,7 +45,7 @@ CHOICES = [
 # the other presets B-Line ships (set up with scripts/bline-ctl.sh models install <id>, not by install.sh)
 OTHERS = [("flint-int4", "Recursive Flint INT4"), ("qwen38-27b-autoround", "Qwen3.8-27B AutoRound"),
           ("qwen38-27b-swift15", "Qwen3.8-27B Swift-1.5"), ("swift15-27b-int4-baked", "Swift-1.5 27B int4 (trained bank)"),
-          ("nanbeige43-33b-int4", "Nanbeige4.3-33B INT4")]
+          ("nanbeige43-33b-int4", "Nanbeige4.3-33B INT4"), ("muse-glimmer", "Muse-Glimmer-1.5-30B")]
 DEFAULT_RULES = "q4=29,q4low=3,q4w8one=59,q38t4=32,q38t2=48,q38t1=64"
 
 

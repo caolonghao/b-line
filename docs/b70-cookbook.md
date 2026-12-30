@@ -703,6 +703,50 @@ Power during decode about 119 W, about 1.7 tok/J.
 - **After the switch:** `json_object` 20/20; tool calling, 20 cases: 20/20 with `reasoning_effort: "low"` (what their clients send), 17/20 with thinking off (the same as `326ce187` with thinking off).
 - Moving straight from a commit older than rc2: rc2's loopback default ([#9](https://github.com/nxtlvlyt/b-line/issues/9)) refuses a `0.0.0.0` bind without a key (exit 2), as documented. Their port is behind an authenticating proxy, so they set `XEN_ALLOW_INSECURE_BIND=1`.
 
+#### 2 x Arc Pro B60: Qwen4-35B-A3B int4 and Muse-Glimmer-1.5-30B, `xenithium-bench` standard (30 Dec 2026)
+
+Our own numbers, measured on this box with `xenithium-bench run --suite standard` (method v1, seed 1, sampling T 0.70 / top-p 0.95 / top-k 20, thinking default, replies natural, corpus engine v4), 0 failed requests in all three runs.
+
+- **Host:** 2 x Arc Pro B60 (24 GB each, 20 Xe cores, 456 GB/s, 2,400 MHz), TP2; AMD Ryzen 5 9600 (6 cores, 12 threads), 61 GiB RAM; Ubuntu 26.10, kernel 7.0.0-44-generic, NEO 26.44.40734.8, oneAPI 2026.2.1, engine build v1.5.7. Cards at `0000:03:00.0` and `0000:08:00.0`.
+- **Qwen4 serving:** the pre-baked int4 (`nxtlvltech/Qwen4-35B-A3B-B-Line-int4`, revision `d22d73d8`) with the RadixArk DFlash 2 drafter, `scripts/b70/serve-2card.sh` on the installer's 24 GB preset (`XEN_CONTEXT=262144 XEN_SLOTS=4 XEN_KV_POOL_TOKENS=1048576 XEN_RESERVE=1.6 XEN_VISION=0`, prompt-read switches on). Snag: the current binary rejects the `auto` default of `XEN_PREFILL_GEMM` (its `--help` lists only `onednn|onednn-all|esimd`); the run used `XEN_PREFILL_GEMM=esimd`, the documented `auto` equivalent on qwen38.
+- **Muse serving:** the unified hub's `W4-g32` weights with the `QAT-g256` overlay auto-detected, `build/bline-server --tp 2 --kv int4 --context 131072 --slots 8 --graphs 1` (the installer's serve line). The drafter run adds `--drafter-model` pointing at the hub's `DBlaze-P8` add-on (block 16, tree 7/23).
+
+**Qwen4-35B-A3B int4** (406 s):
+
+| Metric | Result |
+|---|---:|
+| Headline decode | 293 tok/s (benchmark mix), 268 tok/s (agentic mix) |
+| Concurrency total, 1 / 2 / 4 / 8 / 16 streams | 298 / 447 / 646 / 615 / 664 tok/s |
+| Prefill, 2K / 8K / 32K / 64K / 128K | 8,495 / 9,220 / 9,145 / 9,078 / 8,891 tok/s |
+| Deep decode at 32K / 109K | 247 / 250 tok/s |
+| Quality (34 checkable, greedy) / JSON schema | 34/34 / 3/3 |
+| Board power, clocks | 226-274 W mean, 2,400 MHz throughout |
+
+The 8- and 16-stream TTFTs are queueing on the 4-slot preset, not decode speed: per-stream decode at 8 and 16 streams was 175 and 183 tok/s.
+
+**Muse-Glimmer-1.5-30B, no drafter** (2,218 s):
+
+| Metric | Result |
+|---|---:|
+| Headline decode | 49.1 tok/s (both mixes; 1.01 tokens per streamed update) |
+| Concurrency total, 1 / 2 / 4 / 8 / 16 streams | 48.4 / 87.8 / 175 / 265 / 303 tok/s |
+| Prefill, 2K / 8K / 32K / 64K | 2,969 / 3,163 / 2,881 / 2,509 tok/s |
+| Deep decode at 32K / 109K | 44.3 / 37.5 tok/s |
+| Quality (34 checkable, greedy) / JSON schema | 32/34 / 0/3 |
+
+**Muse-Glimmer-1.5-30B with DBlaze-P8** (817 s):
+
+| Metric | Result |
+|---|---:|
+| Headline decode | 221 tok/s (benchmark mix), 196 tok/s (agentic mix) |
+| Concurrency total, 1 / 2 / 4 / 8 / 16 streams | 171 / 281 / 377 / 409 / 450 tok/s |
+| Prefill, 2K / 8K / 32K / 64K | 3,019 / 3,121 / 2,815 / 2,455 tok/s |
+| Deep decode at 32K / 109K | 115 / 89.5 tok/s |
+| Quality (34 checkable, greedy) / JSON schema | 32/34 / 0/3 |
+| Board power, clocks | 257-302 W mean, 2,400 MHz throughout |
+
+The drafter takes Muse from 49.1 to 221 tok/s headline (5.77 tokens per speculative step in the decode scenario). The 0/3 JSON-schema rows in both Muse runs are a thinking-budget artifact, not a speed result: with the default (xhigh) reasoning effort the replies hit the 800-token reply cap before emitting JSON. The two wrong quality answers in each Muse run likewise ended without an `ANSWER:` line at the reply cap. Prefill does not move with the drafter (about 2.5-3.1K tok/s either way), so the drafterless and drafter runs agree on prompt reading within run-to-run spread.
+
 #### 2 x Arc Pro B70, Qwen3.8-Flash-Next on rc3 and rc7 (issue #16)
 
 A tester's own numbers from nxtlvlyt/b-line [issue #16](https://github.com/nxtlvlyt/b-line/issues/16) (jinsoojinsoo; shared with their OK and credited to the issue). Their report was drafted with an AI agent from their raw bench logs; the measurements are theirs, on their hardware. We did not repeat them. This fills the 2-card Qwen3.8 cell we had not measured.
