@@ -475,12 +475,18 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
         const bool w4d = sp.store == DenseSpec::Store::w4d;
         const bool gptq = (sp.store == DenseSpec::Store::w4 || w4d) && sp.w4_layout == W4L::gptq;
         const int64_t src_cols = w4 || w4d ? w4_k(*it.t, sp.w4_layout) : it.t->numel() / std::max<int64_t>(1, it.t->dim(0));
-        // slice row r -> its source row's bytes (appended tensors follow the first)
-        auto src_row = [&it, &buf, src_cols](int64_t r) -> const uint8_t * {
+        // slice row r -> its source row's bytes (appended tensors follow the first).
+        // DenseSpec:source_override: a host-side replacement for the tensor's own bytes (the
+        // checkpoint's shard is never written); the appended tensors still come from the read.
+        const uint8_t *const ovr = sp.source_override;
+        auto src_row = [&it, &buf, src_cols, ovr](int64_t r) -> const uint8_t * {
           for (size_t i = 0; i < it.src_rows.size(); ++i) {
             const auto &rg = it.src_rows[i];
-            if (r < rg.second - rg.first)
-              return buf.data(*it.src_t[i]) + (static_cast<size_t>(rg.first + r) * src_cols + it.col0) * it.esize;
+            if (r < rg.second - rg.first) {
+              const size_t sr = static_cast<size_t>(rg.first + r);
+              if (ovr && i == 0) return ovr + (sr * src_cols + it.col0) * it.esize;
+              return buf.data(*it.src_t[i]) + (sr * src_cols + it.col0) * it.esize;
+            }
             r -= rg.second - rg.first;
           }
           throw std::logic_error("dense store: slice row out of range");

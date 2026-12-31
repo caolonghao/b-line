@@ -139,8 +139,12 @@ struct ActionPlan {
   double prefill_chunk_scale = 1.0;      // 1.0 = unchanged, 0.5 = half
 };
 
-// The plan a level asks for. Pure: no state, no I/O.
+// The plan a level asks for when both axes are at `level` (pure: no state, no I/O).
 ActionPlan plan_for(PressureLevel level);
+// Axis-aware plan (issue #190): prefix-cache snapshots and unpinned mmap tables live in host RAM, not GPU VRAM,
+// so VRAM-only pressure must never trim host-RAM prefix cache or drop mmap; host-RAM pressure trims prefix cache
+// and mmap without freezing/evicting GPU command graphs. RED pauses admission and halves prefill on either axis.
+ActionPlan plan_for(PressureLevel vram_level, PressureLevel ram_level);
 
 // ---- hooks -----------------------------------------------------------------------------------------------------
 // The arch's reactions. Any of them may be null. `on_level_change` is called on every transition (from -> to);
@@ -157,6 +161,8 @@ struct GovernorHooks {
 // ---- telemetry -------------------------------------------------------------------------------------------------
 struct GovernorStats {
   PressureLevel level = PressureLevel::green;
+  PressureLevel vram_level = PressureLevel::green;
+  PressureLevel ram_level = PressureLevel::green;
   PressureLevel peak_level = PressureLevel::green;
   uint64_t transitions = 0;  // level changes since start
   uint64_t escalations = 0;  // changes to a worse level
@@ -189,6 +195,8 @@ class MemoryGovernor {
   PressureLevel observe(const MemorySnapshot &snap);
 
   PressureLevel level() const;
+  PressureLevel vram_level() const;
+  PressureLevel ram_level() const;
   ActionPlan plan() const;
   GovernorStats stats() const;
   const GovernorThresholds &thresholds() const { return th_; }
@@ -201,9 +209,12 @@ class MemoryGovernor {
   PressureLevel classify(const MemorySnapshot &snap) const;
 
  private:
+  PressureLevel classify_vram(const MemorySnapshot &snap) const;
+  PressureLevel classify_ram(const MemorySnapshot &snap) const;
   // The level the snapshot maps to, with the recovery margin applied against `current`.
-  PressureLevel decide(const MemorySnapshot &snap, PressureLevel current) const;
-  void apply(PressureLevel next, const MemorySnapshot &snap);
+  static PressureLevel decide_axis(PressureLevel raw, PressureLevel current, uint64_t free_bytes, bool available,
+                                   uint64_t yellow_thr, uint64_t orange_thr, uint64_t red_thr, uint64_t hyst);
+  void apply(PressureLevel next_vram, PressureLevel next_ram, const MemorySnapshot &snap);
 
   ProbeFn probe_;
   GovernorThresholds th_;
@@ -212,6 +223,8 @@ class MemoryGovernor {
 
   mutable std::mutex mu_;
   PressureLevel level_ = PressureLevel::green;
+  PressureLevel vram_level_ = PressureLevel::green;
+  PressureLevel ram_level_ = PressureLevel::green;
   PressureLevel peak_ = PressureLevel::green;
   ActionPlan plan_{};
   MemorySnapshot last_{};

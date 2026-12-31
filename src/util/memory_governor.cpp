@@ -107,25 +107,36 @@ uint64_t read_meminfo_available_bytes() {
 
 // ---- the plan --------------------------------------------------------------------------------------------------
 
-ActionPlan plan_for(PressureLevel level) {
+ActionPlan plan_for(PressureLevel vram_level, PressureLevel ram_level) {
   ActionPlan p;
-  if (level == PressureLevel::green) return p;
-  // YELLOW: shed the cheap, reversible caches first.
-  p.freeze_secondary_graphs = true;
-  p.evict_secondary_graphs = true;
-  p.trim_prefix_cache_to_spill = true;
-  if (level == PressureLevel::yellow) return p;
-  // ORANGE: give VRAM back to the card.
-  p.shrink_hot_experts = true;
-  p.spill_cold_kv = true;
-  p.fallback_mmap_to_pread = true;
-  if (level == PressureLevel::orange) return p;
-  // RED: trade latency for uptime.
-  p.halve_prefill_chunk = true;
-  p.cap_active_slots = true;
-  p.pause_admission = true;
-  p.prefill_chunk_scale = 0.5;
+  // VRAM-axis actions (free GPU VRAM):
+  if (vram_level >= PressureLevel::yellow) {
+    p.freeze_secondary_graphs = true;
+    p.evict_secondary_graphs = true;
+  }
+  if (vram_level >= PressureLevel::orange) {
+    p.shrink_hot_experts = true;
+    p.spill_cold_kv = true;
+  }
+  // Host-RAM-axis actions (free host RAM; never triggered by VRAM-only dips, see #190):
+  if (ram_level >= PressureLevel::yellow) {
+    p.trim_prefix_cache_to_spill = true;
+  }
+  if (ram_level >= PressureLevel::orange) {
+    p.fallback_mmap_to_pread = true;
+  }
+  // RED on either axis: trade latency for uptime.
+  if (vram_level == PressureLevel::red || ram_level == PressureLevel::red) {
+    p.halve_prefill_chunk = true;
+    p.cap_active_slots = true;
+    p.pause_admission = true;
+    p.prefill_chunk_scale = 0.5;
+  }
   return p;
+}
+
+ActionPlan plan_for(PressureLevel level) {
+  return plan_for(level, level);
 }
 
 // ---- the governor ----------------------------------------------------------------------------------------------
@@ -133,44 +144,45 @@ ActionPlan plan_for(PressureLevel level) {
 MemoryGovernor::MemoryGovernor(ProbeFn probe, GovernorThresholds thresholds, GovernorHooks hooks)
     : probe_(std::move(probe)), th_(thresholds), hooks_(std::move(hooks)) {
   sanitize_thresholds(th_);
-  plan_ = plan_for(PressureLevel::green);
+  plan_ = plan_for(PressureLevel::green, PressureLevel::green);
 }
 
 MemoryGovernor::~MemoryGovernor() = default;
 
-PressureLevel MemoryGovernor::classify(const MemorySnapshot &snap) const {
-  // A figure the platform cannot report is not a zero: it simply does not vote.
-  const bool vram = snap.vram_available;
-  const bool ram = snap.ram_available;
-  if (!vram && !ram) return PressureLevel::green;
-  if ((vram && snap.vram_free_bytes < th_.red_vram_bytes) || (ram && snap.ram_available_bytes < th_.red_ram_bytes))
-    return PressureLevel::red;
-  if ((vram && snap.vram_free_bytes < th_.orange_vram_bytes) || (ram && snap.ram_available_bytes < th_.orange_ram_bytes))
-    return PressureLevel::orange;
-  if ((vram && snap.vram_free_bytes < th_.yellow_vram_bytes) || (ram && snap.ram_available_bytes < th_.yellow_ram_bytes))
-    return PressureLevel::yellow;
+PressureLevel MemoryGovernor::classify_vram(const MemorySnapshot &snap) const {
+  if (!snap.vram_available) return PressureLevel::green;
+  if (snap.vram_free_bytes < th_.red_vram_bytes) return PressureLevel::red;
+  if (snap.vram_free_bytes < th_.orange_vram_bytes) return PressureLevel::orange;
+  if (snap.vram_free_bytes < th_.yellow_vram_bytes) return PressureLevel::yellow;
   return PressureLevel::green;
 }
 
-PressureLevel MemoryGovernor::decide(const MemorySnapshot &snap, PressureLevel current) const {
-  const PressureLevel raw = classify(snap);
+PressureLevel MemoryGovernor::classify_ram(const MemorySnapshot &snap) const {
+  if (!snap.ram_available) return PressureLevel::green;
+  if (snap.ram_available_bytes < th_.red_ram_bytes) return PressureLevel::red;
+  if (snap.ram_available_bytes < th_.orange_ram_bytes) return PressureLevel::orange;
+  if (snap.ram_available_bytes < th_.yellow_ram_bytes) return PressureLevel::yellow;
+  return PressureLevel::green;
+}
+
+PressureLevel MemoryGovernor::classify(const MemorySnapshot &snap) const {
+  // A figure the platform cannot report is not a zero: it simply does not vote.
+  const PressureLevel v = classify_vram(snap);
+  const PressureLevel r = classify_ram(snap);
+  return v >= r ? v : r;
+}
+
+PressureLevel MemoryGovernor::decide_axis(PressureLevel raw, PressureLevel current, uint64_t free_bytes, bool available,
+                                          uint64_t yellow_thr, uint64_t orange_thr, uint64_t red_thr, uint64_t hyst) {
   if (raw >= current) return raw;  // escalating (or holding): no margin needed
   // Recovering: only step down once free memory is clear of the threshold that holds the current level, by the
   // recovery margin. One step per poll, so a fast recovery walks RED -> ORANGE -> YELLOW -> GREEN.
-  const bool vram = snap.vram_available;
-  const bool ram = snap.ram_available;
-  auto clear_of = [&](uint64_t vram_thr, uint64_t ram_thr, uint64_t hyst_vram, uint64_t hyst_ram) {
-    const bool v_ok = !vram || snap.vram_free_bytes >= vram_thr + hyst_vram;
-    const bool r_ok = !ram || snap.ram_available_bytes >= ram_thr + hyst_ram;
-    return v_ok && r_ok;
-  };
+  auto clear_of = [&](uint64_t thr) { return !available || free_bytes >= thr + hyst; };
   PressureLevel next = current;
   while (next > PressureLevel::green) {
-    const bool clear = next == PressureLevel::red
-                           ? clear_of(th_.red_vram_bytes, th_.red_ram_bytes, th_.hysteresis_vram_bytes, th_.hysteresis_ram_bytes)
-                       : next == PressureLevel::orange
-                           ? clear_of(th_.orange_vram_bytes, th_.orange_ram_bytes, th_.hysteresis_vram_bytes, th_.hysteresis_ram_bytes)
-                           : clear_of(th_.yellow_vram_bytes, th_.yellow_ram_bytes, th_.hysteresis_vram_bytes, th_.hysteresis_ram_bytes);
+    const bool clear = next == PressureLevel::red      ? clear_of(red_thr)
+                       : next == PressureLevel::orange ? clear_of(orange_thr)
+                                                       : clear_of(yellow_thr);
     if (!clear) break;
     next = static_cast<PressureLevel>(static_cast<uint8_t>(next) - 1);
     break;  // one step per poll
@@ -178,13 +190,17 @@ PressureLevel MemoryGovernor::decide(const MemorySnapshot &snap, PressureLevel c
   return next;
 }
 
-void MemoryGovernor::apply(PressureLevel next, const MemorySnapshot &snap) {
-  // Called with mu_ held.
+void MemoryGovernor::apply(PressureLevel next_vram, PressureLevel next_ram, const MemorySnapshot &snap) {
+  // Called with mu_ held. Always refresh per-axis levels and the ActionPlan before the combined-level transition
+  // check so an axis shift at the same combined level (e.g. VRAM YELLOW -> VRAM+RAM YELLOW) updates the plan.
   const PressureLevel from = level_;
+  const PressureLevel next = next_vram >= next_ram ? next_vram : next_ram;
   last_ = snap;
+  vram_level_ = next_vram;
+  ram_level_ = next_ram;
+  plan_ = plan_for(next_vram, next_ram);
   if (next == from) return;
   level_ = next;
-  plan_ = plan_for(next);
   ++transitions_;
   if (next > from) ++escalations_;
   else ++recoveries_;
@@ -242,8 +258,13 @@ PressureLevel MemoryGovernor::observe(const MemorySnapshot &snap) {
     return level_;
   }
   ++polls_;
-  const PressureLevel next = decide(snap, level_);
-  apply(next, snap);
+  const PressureLevel next_vram = decide_axis(classify_vram(snap), vram_level_, snap.vram_free_bytes, snap.vram_available,
+                                              th_.yellow_vram_bytes, th_.orange_vram_bytes, th_.red_vram_bytes,
+                                              th_.hysteresis_vram_bytes);
+  const PressureLevel next_ram = decide_axis(classify_ram(snap), ram_level_, snap.ram_available_bytes, snap.ram_available,
+                                             th_.yellow_ram_bytes, th_.orange_ram_bytes, th_.red_ram_bytes,
+                                             th_.hysteresis_ram_bytes);
+  apply(next_vram, next_ram, snap);
   return level_;
 }
 
@@ -278,6 +299,16 @@ PressureLevel MemoryGovernor::level() const {
   return level_;
 }
 
+PressureLevel MemoryGovernor::vram_level() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return vram_level_;
+}
+
+PressureLevel MemoryGovernor::ram_level() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return ram_level_;
+}
+
 ActionPlan MemoryGovernor::plan() const {
   std::lock_guard<std::mutex> lk(mu_);
   return plan_;
@@ -287,6 +318,8 @@ GovernorStats MemoryGovernor::stats() const {
   std::lock_guard<std::mutex> lk(mu_);
   GovernorStats s;
   s.level = level_;
+  s.vram_level = vram_level_;
+  s.ram_level = ram_level_;
   s.peak_level = peak_;
   s.transitions = transitions_;
   s.escalations = escalations_;
@@ -306,7 +339,9 @@ void MemoryGovernor::set_enabled(bool on) {
   enabled_.store(on, std::memory_order_release);
   if (!on) {  // off: back to GREEN, no hook (the caller asked for the governor to be out of the way)
     level_ = PressureLevel::green;
-    plan_ = plan_for(PressureLevel::green);
+    vram_level_ = PressureLevel::green;
+    ram_level_ = PressureLevel::green;
+    plan_ = plan_for(PressureLevel::green, PressureLevel::green);
   }
 }
 

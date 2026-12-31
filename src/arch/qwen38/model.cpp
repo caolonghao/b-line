@@ -5,6 +5,7 @@
 #include "xenithium/arch/common/gpu_sample.hpp"
 #include "xenithium/arch/qwen38/decode_profile.hpp"
 #include "xenithium/arch/qwen38/decode_tuning.hpp"
+#include "xenithium/arch/qwen38/loopfix.hpp"
 #include "xenithium/arch/qwen38/smallcard_defaults.hpp"
 #include "xenithium/arch/qwen38/tail_guard.hpp"
 
@@ -213,6 +214,49 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
           break;
         }
   if (opt.w4_rot && ls_.w4_overrides == 0) throw std::invalid_argument("qwen38 model: w4_rot rotates the w4_tensors matrices: name some (GDN in_proj_qkv / out_proj)");
+  // --qwen4-loopfix (Issue #156, default OFF): the verified degenerate attention heads of Qwen4-35B-A3B
+  // layer 39's o_proj are masked by zeroing their output columns. The mask is applied to a host-side
+  // deep copy of the tensor's source bytes, handed to the store through DenseSpec:source_override, so
+  // the checkpoint's shard is never written. The geometry and the source dtype are checked fail-closed
+  // (loopfix.hpp); the plan's store (int8 or bf16) is irrelevant to the mask, which rewrites the
+  // source before the store quantises or packs it.
+  if (opt.qwen4_loopfix) {
+    const LoopFixSpec lf = qwen4_loopfix_spec();
+    bool seen = false;
+    for (auto &sp : plan) {
+      if (!loopfix_applies(sp.name, sp.layer, lf)) continue;
+      seen = true;
+      const auto *t = ck_.find(sp.name);
+      if (!t) throw std::runtime_error("qwen4-loopfix: " + sp.name + " is missing from the checkpoint");
+      const int64_t rows = t->dim(0), cols = t->numel() / std::max<int64_t>(1, rows);
+      loopfix_check_geometry(rows, cols, lf);
+      if (t->dtype != model::DType::bf16 && t->dtype != model::DType::f32)
+        throw std::runtime_error("qwen4-loopfix: " + sp.name + " has dtype " + t->dtype_str +
+                                 "; the mask rewrites bf16 or fp32 sources only (re-bake the checkpoint as bf16)");
+      const LoopFixFormat fmt = t->dtype == model::DType::f32 ? LoopFixFormat::fp32 : LoopFixFormat::bf16;
+      // The masked deep copy: the store reads the checkpoint's own bytes, so the mask is applied to a
+      // host copy and the plan's tensor is served from it (the source file is never written).
+      const auto &shard = ck_.shards().at(t->shard);
+      std::ifstream in(shard.path, std::ios::binary);
+      if (!in) throw std::runtime_error("qwen4-loopfix: cannot open shard " + shard.path);
+      in.seekg(static_cast<std::streamoff>(t->offset), std::ios::beg);
+      std::vector<uint8_t> raw(static_cast<size_t>(t->bytes));
+      if (!in.read(reinterpret_cast<char *>(raw.data()), static_cast<std::streamsize>(t->bytes)))
+        throw std::runtime_error("qwen4-loopfix: short read on tensor " + sp.name);
+      const LoopFixResult r = loopfix_apply(raw.data(), rows, cols, fmt, lf);
+      loopfix_copy_ = std::move(r.data);
+      // Post-mask zero guard (fail-closed): the masked columns must be EXACTLY zero in the bytes the
+      // store is about to read. A mask that did not land, or a geometry that drifted, stops the load
+      // here instead of silently serving unmasked weights.
+      loopfix_verify_or_throw(loopfix_copy_.data(), rows, cols, fmt, lf, sp.name.c_str());
+      sp.source_override = loopfix_copy_.data();  // the store reads the masked copy, never the shard
+      std::fprintf(stderr, "qwen38: --qwen4-loopfix: masked %lld elements of %s (layer %d, heads 9 and 12, cols 2304..2559 and 3072..3327)\n",
+                   static_cast<long long>(r.zeroed_elems), sp.name.c_str(), lf.layer);
+    }
+    if (!seen)
+      throw std::runtime_error("qwen4-loopfix: no layer " + std::to_string(lf.layer) +
+                               " self_attn.o_proj.weight in this checkpoint's dense plan: the mask is built for Qwen4-35B-A3B (40 layers)");
+  }
   // The routed experts' raw reads need no placement, so their reader starts now; its first read waits for the dense
   // reader's last (two readers at once slow the drive) and then runs while the dense weights pack and the expert
   // memory is allocated: up to kExpertReadAhead layers (~1.3 GB each), at most a quarter of the available host
@@ -232,6 +276,44 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   }
   dense_->load(ck_, plan, opt.threads);
   ls_.dense_s = dense_->stats().total_s;
+  // --qwen4-loopfix (Issue #156): the DEVICE half of the post-mask zero guard. The host guard above
+  // proved the masked copy is zero; this reads the masked columns back from every card after the
+  // store quantised / packed them and fails closed if any element is nonzero. Opt-in with the flag
+  // (no copy, no work when off). o_proj is Split::cols, so each card holds a contiguous column
+  // slice: head 9 (cols 2304..2559) and head 12 (cols 3072..3327) land whole on one card each at
+  // TP1/TP2 and are checked on whichever card's slice covers them.
+  if (opt.qwen4_loopfix) {
+    const LoopFixSpec lf = qwen4_loopfix_spec();
+    for (const auto &sp : plan) {
+      if (!loopfix_applies(sp.name, sp.layer, lf)) continue;
+      for (int c = 0; c < nc_; ++c) {
+        const load::DeviceTensor &dt = dense_->at(c, sp.name);
+        if (dt.store != model::DenseSpec::Store::i8 && dt.store != model::DenseSpec::Store::bf16)
+          throw std::runtime_error("qwen4-loopfix: device guard: " + sp.name + " on card " + std::to_string(c) +
+                                   " is stored as neither i8 nor bf16: the guard cannot read it back");
+        const LoopFixFormat fmt = dt.store == model::DenseSpec::Store::i8 ? LoopFixFormat::i8_row : LoopFixFormat::bf16;
+        const int esize = loopfix_esize(fmt);
+        LoopFixDeviceSlice sl;
+        sl.rows = dt.rows;
+        sl.rows_pad = (dt.rows + 15) / 16 * 16;
+        sl.cols = dt.cols;
+        sl.col0 = dt.cols * c;  // Split::cols: this card's first source column
+        sl.scale_off = dt.scale ? static_cast<size_t>(reinterpret_cast<const uint8_t *>(dt.scale) - dt.ptr) : 0;
+        sl.packed_dpas = true;  // DenseStore Phase B packs i8/bf16 matrices into DPAS tiles
+        if (loopfix_slice_cols(sl, lf).empty()) continue;  // this card's slice covers neither masked head
+        const size_t bytes = dt.bytes > 0
+                                 ? dt.bytes
+                                 : (fmt == LoopFixFormat::i8_row
+                                        ? sl.scale_off + static_cast<size_t>(sl.rows_pad) * 4
+                                        : static_cast<size_t>(sl.rows_pad) * static_cast<size_t>(sl.cols) * static_cast<size_t>(esize));
+        std::vector<uint8_t> host(bytes);
+        fab_.copy(static_cast<size_t>(c)).copy(host.data(), dt.ptr, bytes, /*blocking=*/true);
+        loopfix_verify_slice_or_throw(host.data(), sl, fmt, lf, (sp.name + " card " + std::to_string(c)).c_str());
+      }
+      std::fprintf(stderr, "qwen38: --qwen4-loopfix: device post-mask zero guard passed for %s on %d card(s)\n",
+                   sp.name.c_str(), nc_);
+    }
+  }
   head_ = std::make_unique<Head>(fab, *dense_, cfg_, buf_rows_);
   cands_ = std::make_unique<HeadCands>(fab, head_->vocab_per_card(), buf_rows_);  // before any VRAM fit
   const char *gs = std::getenv("XEN_GPU_SAMPLE");

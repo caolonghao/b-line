@@ -513,6 +513,24 @@ int server_main(int argc, char **argv) {
   if (arch->id() == "qwen38")
     std::fprintf(stderr, "server: markup guard %s\n", scfg.markup_guard ? "on (request text never becomes a control token)"
                                                                          : "OFF (--markup-guard 0 / XEN_MARKUP_GUARD=0: spans without the guard)");
+  if (o.script_filter != "off") {  // opt-in foreign-script logit filter; off allocates nothing and changes no path
+    text::ScriptFilterMode smode = text::ScriptFilterMode::Off;
+    if (!text::parse_script_filter_mode(o.script_filter, smode) || smode == text::ScriptFilterMode::Off) {
+      std::fprintf(stderr, "server: --script-filter %s: takes off, auto or ban-cjk\n", o.script_filter.c_str());
+      return 2;
+    }
+    auto sf = std::make_shared<text::ScriptFilter>();
+    sf->set_mode(smode);
+    const int32_t tvocab = std::max(0, tok.vocab_size());
+    std::vector<std::string> pieces(static_cast<size_t>(tvocab));
+    for (int32_t id = 0; id < tvocab; ++id) tok.decode_piece(id, pieces[static_cast<size_t>(id)], true);
+    sf->build_mask(pieces);
+    size_t flagged = 0;
+    for (uint8_t f : sf->mask()) flagged += f != 0;
+    std::fprintf(stderr, "server: script filter %s (%d vocab tokens, %zu flagged)\n",
+                 text::script_filter_mode_name(smode), tvocab, flagged);
+    scfg.script_filter = std::move(sf);
+  }
   scfg.eos_ids = eos;
   scfg.vocab = vocab;  // token masks cover the logits row (structured output); 0 with the stub
   scfg.media = backend ? backend->media() : nullptr;  // Image input (--vision 1)

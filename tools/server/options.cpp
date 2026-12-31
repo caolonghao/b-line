@@ -77,6 +77,11 @@
 // --decode-moe auto|w4a8|w4a16|w8a16 [w4a16] the decode experts' activations: int8 or bf16; auto = as the checkpoint's
 //   experts were tuned (quantization_config.act_bits 8: w4a8). An int8-expert checkpoint (w8r1) runs W8A16: auto, w8a16
 //   and w4a16 (bf16 activations) name it, w4a8 is refused; w8a16 on an int4 checkpoint is refused
+// --qwen4-loopfix 0|1 [0] qwen38: mask the verified degenerate attention heads of Qwen4-35B-A3B layer 39
+//   o_proj (head 9 cols 2304..2559, head 12 cols 3072..3327) on a load-time deep copy; 0 overhead when off
+// --script-filter off|auto|ban-cjk [off] opt-in foreign-script logit filter: auto adds a soft -10.0 penalty to
+//   non-Latin script tokens unless the prompt asks for translation / names a foreign language; ban-cjk hard-bans
+//   CJK + Hangul tokens and soft-penalises other foreign scripts. Off allocates no mask and changes no sampling path
 // --gdn-w4 int8|int4|int4-qkvz [int8] the GDN projections' format: int8 rows (converted from the BF16 checkpoint) or
 //   the directory's int4 GPTQ tensors (`xenithium-bake gdn4-calib`; int4-qkvz: in_proj_qkv | z only, out_proj int8):
 //   a numerics change
@@ -428,6 +433,8 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--dory-kv-mode", "last_loop|per_loop", str(o.dory_kv_mode)},
       {"--dory-loop-draft", "0|1", i32(o.dory_loop_draft)},
       {"--q38-drafter-int4", "0|1", i32(o.q38_drafter_int4)},
+      {"--qwen4-loopfix", "0|1", i32(o.qwen4_loopfix)},
+      {"--script-filter", "off|auto|ban-cjk", str(o.script_filter)},
       {"--drafter-feat-shift", "0|1", i32(o.drafter_feat_shift)},
       {"--drafter-feat-tap", "0|1", i32(o.drafter_feat_tap)},
       {"--moe-topk", "0|1..16", [&o](const std::string &v) {  // strict: a typo must not read as 0 (= the stock top-k) in an A/B
@@ -628,6 +635,9 @@ int validate(const serve::Options &o) {
   if (!o.dory_kv_mode.empty() && o.dory_kv_mode != "last_loop" && o.dory_kv_mode != "per_loop") return bad("--dory-kv-mode takes last_loop or per_loop");
   if (o.dory_loop_draft != -1 && o.dory_loop_draft != 0 && o.dory_loop_draft != 1) return bad("--dory-loop-draft takes 0 or 1");
   if (o.q38_drafter_int4 != 0 && o.q38_drafter_int4 != 1) return bad("--q38-drafter-int4 takes 0 or 1");
+  if (o.qwen4_loopfix != 0 && o.qwen4_loopfix != 1) return bad("--qwen4-loopfix takes 0 or 1");
+  if (!one_of(o.script_filter, {"off", "auto", "ban-cjk"}))
+    return bad("--script-filter takes off|auto|ban-cjk (XEN_SCRIPT_FILTER the same)");
   if (o.drafter_feat_shift != 0 && o.drafter_feat_shift != 1) return bad("--drafter-feat-shift takes 0 or 1");
   if (o.drafter_feat_tap != 0 && o.drafter_feat_tap != 1) return bad("--drafter-feat-tap takes 0 or 1");
   if (o.moe_topk < 0 || o.moe_topk > kernels::kMoeTopkLanes)
@@ -902,6 +912,10 @@ int parse(int argc, char **argv, serve::Options &o) {
       if (const char *v = std::getenv("XEN_DECODE_MOE_WIRE"); v && v[0] != '\0') o.decode_moe_wire = v;
     if (!given("--q38-drafter-int4"))
       if (const char *v = std::getenv("XEN_Q38_DRAFTER_INT4"); v && v[0] != '\0') o.q38_drafter_int4 = bit(v);
+    if (!given("--qwen4-loopfix"))
+      if (const char *v = std::getenv("XEN_QWEN4_LOOPFIX"); v && v[0] != '\0') o.qwen4_loopfix = bit(v);
+    if (!given("--script-filter"))
+      if (const char *v = std::getenv("XEN_SCRIPT_FILTER"); v && v[0] != '\0') o.script_filter = v;
     if (!given("--copy-lookup"))
       if (const char *v = std::getenv("XEN_MUSE_COPY_LOOKUP"); v && v[0] != '\0') o.copy_lookup = bit(v);
     if (!given("--burst-edit"))

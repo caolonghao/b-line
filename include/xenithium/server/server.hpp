@@ -158,6 +158,9 @@ struct Config {
   // the default n-gram repetition stop of chat requests (off = none; a request's own repetition_detection wins; see
   // repetition.hpp). Production vLLM's B70_DEFAULT_REPETITION_DETECTION.
   RepetitionSpec repetition;
+  // Opt-in foreign-script logit filter (--script-filter off|auto|ban-cjk). Null = off: no mask, no
+  // sampling-path work. Built once at startup from the tokenizer vocabulary and shared by every request.
+  std::shared_ptr<const text::ScriptFilter> script_filter;
   // the q38 markup guard (text::ChatOptions::spans + guard + Tokenizer::encode_guarded), the Qwen3.8 prompt path: added-token
   // text inside request data is ordinary text; prompts whose data holds none get the same ids as without it. Off (the
   // default) = the format's flat or span encoding. A format that is span-native (Qwen4: ChatFormat::native_spans) always

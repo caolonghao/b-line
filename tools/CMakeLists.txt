@@ -33,6 +33,9 @@ xenithium_tool(xenithium-ds41-pipe HOST SOURCES ../src/arch/ds41/pipeline_main.c
 target_include_directories(xenithium-ds41-pipe PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src/kernels)
 target_compile_definitions(xenithium-ds41-pipe PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_tool(xenithium-inspect HOST SOURCES inspect/main.cpp LIBS xenithium_model)
+# Clean-room Xing4.1-Flash compatibility scaffolding: CPU-only config summary + VRAM planner (no device).
+xenithium_tool(xenithium-xing41-vram-plan HOST SOURCES ../xing41/tools/xing41_vram_plan.cpp ../xing41/arch_xing41.cpp ../xing41/vram_planner.cpp)
+target_include_directories(xenithium-xing41-vram-plan PRIVATE ${PROJECT_SOURCE_DIR}/xing41)
 # nemo arch host forward (M1 port): greedy + per-step logits from token ids, for the llama.cpp reference comparison.
 xenithium_tool(xenithium-nemo-forward HOST SOURCES nemo-forward/main.cpp LIBS xenithium_model)
 

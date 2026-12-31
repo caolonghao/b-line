@@ -121,9 +121,10 @@ class Sampler {
   bool cands_ok(int T) const;
   // True when on-device GPU sampling can handle this request directly without penalties/logit_bias.
   bool gpu_sample_ok() const {
-    return p_.temperature >= 0.0f && p_.top_k <= 2048 && p_.logit_bias.empty() &&
+    return !script_active_ && p_.temperature >= 0.0f && p_.top_k <= 2048 && p_.logit_bias.empty() &&
            p_.repetition_penalty == 1.0f && p_.frequency_penalty == 0.0f && p_.presence_penalty == 0.0f;
   }
+  bool script_filter_on() const { return script_active_; }
   uint64_t key() const { return key_; }
   uint64_t n_out() const { return n_out_; }
   const SamplingParams &params() const { return p_; }
@@ -147,6 +148,11 @@ class Sampler {
   double uniform() const;
 
   SamplingParams p_;
+  bool script_active_ = false;
+  bool script_unlocked_ = false;
+  text::ScriptFilterMode script_mode_ = text::ScriptFilterMode::Off;
+  const uint8_t *script_mask_ = nullptr;
+  size_t script_mask_size_ = 0;
   uint64_t key_ = 0;    // the seed, or a random one
   uint64_t n_out_ = 0;  // tokens emitted so far (accept): the position of the next draw
   std::unordered_map<int32_t, int32_t> out_counts_;  // output tokens

@@ -190,6 +190,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.prefill_moe_bias = o.prefill_moe == "w4a16-fast";
   mo.prefill_dense_a8 = o.prefill_dense == "w8a8" || o.prefill_dense == "w8a8-row";
   mo.prefill_dense_a8_row = o.prefill_dense == "w8a8-row";
+  mo.qwen4_loopfix = o.qwen4_loopfix != 0;  // --qwen4-loopfix / XEN_QWEN4_LOOPFIX (Issue #156, default OFF)
   auto env_default_on = [](const char *name) {
     const char *e = std::getenv(name);
     if (!e || !*e) return true;

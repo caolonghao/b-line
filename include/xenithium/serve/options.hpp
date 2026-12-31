@@ -178,6 +178,12 @@ struct Options {
   // qwen38 DFlash2 opt-in 4-bit drafter weights (0 = int8 default unchanged, 1 = int4 g128 RTN + fused w4a16 swiglu;
   // --q38-drafter-int4 / XEN_Q38_DRAFTER_INT4). Separate from drafter_int4 (1) so qwen38's default stays unchanged.
   int q38_drafter_int4 = 0;
+  // qwen38 (opt-in, default OFF): mask the verified degenerate attention heads of Qwen4-35B-A3B
+  // layer 39's o_proj (Issue #156) by zeroing their output columns on a load-time deep copy.
+  // 0 = off (no allocation, no work), 1 = on. --qwen4-loopfix / XEN_QWEN4_LOOPFIX.
+  int qwen4_loopfix = 0;
+  // Opt-in foreign-script logit filter (default off): off | auto | ban-cjk. --script-filter / XEN_SCRIPT_FILTER.
+  std::string script_filter = "off";
   int adaptive_depth = 1;
   int unequal_segments = 1;  // a draft depth per request (qwen38 with DFlash)
   int lookup = 4;  // lookup drafting: the match length (0 = off)

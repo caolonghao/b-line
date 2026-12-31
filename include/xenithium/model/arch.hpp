@@ -111,6 +111,12 @@ struct DenseSpec {
   // w4d: a GPTQ int4 Linear (`name` is its `qweight` [k/8][n], `scales` [k/128][n] and the symmetric `qzeros` beside it)
   // dequantised at load (value = scale x (code - 8)) to the dense precision `dense_bytes, stored as that matrix.
   enum class Store : uint8_t { i8, bf16, raw, w4, w4r, w4d };
+  // A host-side replacement for this tensor's source bytes: when non-null the store reads the
+  // tensor's rows from here instead of from the checkpoint's mmap'd shard (the file is never
+  // written). The buffer is `rows x cols` elements of the tensor's own dtype, in the tensor's
+  // own row-major order, and must outlive the store's load(). Used by the opt-in load-time
+  // weight rewrites (qwen38 --qwen4-loopfix) that must not mutate the checkpoint.
+  const uint8_t *source_override = nullptr;
   // w4 orientation: ct = compressed-tensors `weight_packed` [n][k/8] + `weight_scale` [n][k/128];
   // gptq = AutoRound / GPTQ `qweight` [k/8][n] + `scales` [k/128][n] + `qzeros` [k/128][n/8] (must be the
   // symmetric 0x77777777 words). Both land in the same W4 block layout on the card.

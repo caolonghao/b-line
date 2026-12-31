@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "xenithium/core/media_span.hpp"
+#include "xenithium/text/script_guard.hpp"
 
 namespace xenithium::core {
 
@@ -63,6 +64,10 @@ struct SamplingParams {
   int32_t prompt_logprobs = -1;  // >= 0: the prompt's logprobs (echo) + this many top alternatives
   std::unordered_map<int32_t, float> logit_bias;  // added to the logits before sampling (OpenAI logit_bias)
   std::shared_ptr<const ConstraintSpec> constraint;  // structured output: only allowed tokens are picked
+  // Opt-in foreign-script logit filter (--script-filter off|auto|ban-cjk; default null/off):
+  // built once at startup from the vocabulary, shared by every request. Null = no mask and no work.
+  std::shared_ptr<const text::ScriptFilter> script_filter;
+  bool script_unlocked = false;  // Auto mode: this prompt asked for a foreign script (no penalty)
   // Prefix cache: a prompt position worth a snapshot of the sequence state (the server sets it to
   // where a chat request's generation prompt starts: the conversation's next turn shares everything before it). -1 = none.
   int32_t prefix_mark = -1;
@@ -81,8 +86,10 @@ struct SamplingParams {
 
   // Plain greedy decoding: the device's own picks, no logits leave the cards.
   bool greedy() const {
+    const bool script_on = script_filter && script_filter->active() &&
+                           !(script_filter->mode() == text::ScriptFilterMode::Auto && script_unlocked);
     return temperature <= 0.0f && repetition_penalty == 1.0f && presence_penalty == 0.0f &&
-           frequency_penalty == 0.0f && logit_bias.empty() && !constraint;
+           frequency_penalty == 0.0f && logit_bias.empty() && !constraint && !script_on;
   }
 };
 

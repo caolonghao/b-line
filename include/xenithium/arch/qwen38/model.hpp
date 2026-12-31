@@ -287,6 +287,11 @@ struct ModelOptions {
   // With prefill_dense_a8: one activation scale per row over the whole k instead of per 128-k group (PfA8::row: one
   // int32 sum, no fold, 4-tile bodies), and the HC mixer's GEMMs stay W8A16. Server `--prefill-dense w8a8-row`.
   bool prefill_dense_a8_row = false;
+  // Opt-in degenerate-head mask (--qwen4-loopfix / XEN_QWEN4_LOOPFIX, Issue #156): zero the output
+  // columns of Qwen4-35B-A3B layer 39's verified degenerate attention heads (head 9 cols 2304..2559,
+  // head 12 cols 3072..3327) on a load-time deep copy of self_attn.o_proj.weight. Default OFF: no
+  // allocation and no work when off. Fail-closed on any other geometry or weight format.
+  bool qwen4_loopfix = false;
   // The prefill's two-card sums on the bf16 wire (kernels::PairSplit::bf16 / PairRowsWire::bf16: the peer's rows sent
   // as bf16, half the link bytes; both cards sum bf16(own) + bf16(peer) in fp32). The GDN and QSA sums of every prefill
   // call (the drafter's prefill pass included); the MoE sums stay fp32 (its short calls' MoeRowsWire has no bf16 form,
@@ -1170,6 +1175,10 @@ class Model {
   ModelLoadStats ls_;
   StepTimes t_;
   model::Checkpoint ck_;
+  // --qwen4-loopfix (Issue #156): the masked deep copy of layer 39's o_proj source bytes, handed to
+  // the dense store through DenseSpec:source_override. Empty when the flag is off (no allocation).
+  // Declared before dense_ so it outlives the store's load().
+  std::vector<uint8_t> loopfix_copy_;
   std::unique_ptr<load::DenseStore> dense_;
   std::unique_ptr<ExpertStore> experts_;
   std::unique_ptr<Head> head_;

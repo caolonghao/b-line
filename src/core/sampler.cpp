@@ -58,6 +58,15 @@ void select_top(const float *x, int64_t vocab, size_t n, Keep keep, std::vector<
 }  // namespace
 
 Sampler::Sampler(const SamplingParams &p, const std::vector<int32_t> &prompt) : p_(p) {
+  if (p_.script_filter && p_.script_filter->active()) {
+    script_mode_ = p_.script_filter->mode();
+    script_unlocked_ = p_.script_unlocked;
+    script_active_ = !(script_mode_ == text::ScriptFilterMode::Auto && script_unlocked_);
+    if (script_active_) {
+      script_mask_ = p_.script_filter->mask().data();
+      script_mask_size_ = p_.script_filter->mask().size();
+    }
+  }
   if (p.has_seed) key_ = static_cast<uint64_t>(p.seed);
   else key_ = std::random_device{}() ^ (static_cast<uint64_t>(std::random_device{}()) << 32);
   if (p_.repetition_penalty != 1.0f)
@@ -153,6 +162,13 @@ void Sampler::modifiers(const float *x, int64_t vocab, const uint64_t *allowed, 
   // tokens taken as accepted (prepare_row) count as output tokens: seen, and in the counts
   if (p_.repetition_penalty != 1.0f || counted)
     for (int i = 0; i < n_extra; ++i) touch(extra[i]);
+  auto script_pen = [&](int32_t t) -> float {
+    if (!script_active_ || t < 0 || static_cast<size_t>(t) >= script_mask_size_) return 0.0f;
+    return text::script_penalty_for_flags(script_mask_[static_cast<size_t>(t)], script_mode_, script_unlocked_);
+  };
+  if (script_active_)
+    for (int32_t t = 0; t < vocab; ++t)
+      if (script_pen(t) != 0.0f) touch(t);
   auto extra_count = [&](int32_t t) {
     int32_t c = 0;
     for (int i = 0; i < n_extra; ++i) c += extra[i] == t;
@@ -169,6 +185,7 @@ void Sampler::modifiers(const float *x, int64_t vocab, const uint64_t *allowed, 
       if (const auto it = out_counts_.find(t); it != out_counts_.end()) c += it->second;
       if (c > 0) v -= p_.frequency_penalty * static_cast<float>(c) + p_.presence_penalty;
     }
+    if (script_active_) v += script_pen(t);
     if (allowed && !bit(allowed, t)) v = kNegInf;
   }
 }
@@ -292,7 +309,7 @@ void Sampler::keep_top(std::vector<std::pair<float, int32_t>> &c, size_t k, Row 
 }
 
 bool Sampler::cands_ok(int T) const {
-  return p_.temperature > 0.0f && p_.top_k > 0 && p_.top_k <= T && p_.top_k <= kMaxCandidates && p_.logit_bias.empty() &&
+  return !script_active_ && p_.temperature > 0.0f && p_.top_k > 0 && p_.top_k <= T && p_.top_k <= kMaxCandidates && p_.logit_bias.empty() &&
          p_.repetition_penalty == 1.0f && p_.frequency_penalty == 0.0f && p_.presence_penalty == 0.0f;
 }
 

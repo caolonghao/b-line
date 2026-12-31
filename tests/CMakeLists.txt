@@ -407,6 +407,47 @@ target_include_directories(xenithium-test-never-oom-host PRIVATE ${PROJECT_SOURC
 xenithium_test(hy41-adaptive-verify-host SOURCE test_hy41_adaptive_verify_host.cpp LIBS xenithium_util)
 target_include_directories(xenithium-test-hy41-adaptive-verify-host PRIVATE ${PROJECT_SOURCE_DIR}/include)
 
+# Issue #156: the opt-in --qwen4-loopfix degenerate-head mask (layer 39 o_proj, heads 9 and 12): the
+# masked deep copy zeroes exactly the two heads' columns, leaves every other byte alone, never writes
+# the source, and fails closed on any other geometry / format. Pure host (no SYCL).
+xenithium_test(qwen4-loopfix-host)
+
+# Opt-in --script-filter foreign-script logit filter (ScriptGuard clean port): pure header test + the
+# real CLI/env parser and core::Sampler wiring (off / auto / ban-cjk), pure CPU.
+xenithium_test(script-guard-host)
+xenithium_test(script-filter-cli-host TIMEOUT 120 LIBS xenithium_serve)
+target_sources(xenithium-test-script-filter-cli-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)
+target_include_directories(xenithium-test-script-filter-cli-host PRIVATE ${PROJECT_SOURCE_DIR}/include)
+
+# Clean-room Xing4.1-Flash compatibility scaffolding (arch_xing41 + IndexShare scheduler + VRAM planner):
+# CPU-tested host modules, live weight verification pending. The xing41/ folder keeps the staged files
+# byte-for-byte; these gates compile them directly with the host flags and run them from xing41/.
+file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/empty-sysfs)
+add_executable(xenithium-test-xing41-arch ../xing41/tests/test_arch_xing41.cpp ../xing41/arch_xing41.cpp)
+add_executable(xenithium-test-xing41-indexshare ../xing41/tests/test_indexshare.cpp ../xing41/arch_xing41.cpp)
+add_executable(xenithium-test-xing41-vram-plan ../xing41/tests/test_vram_planner.cpp ../xing41/arch_xing41.cpp ../xing41/vram_planner.cpp)
+add_executable(xenithium-test-xing41-chat-template ../xing41/tests/test_chat_template.cpp ../xing41/arch_xing41.cpp)
+foreach(_xt xing41-arch xing41-indexshare xing41-vram-plan xing41-chat-template)
+  xenithium_host(xenithium-test-${_xt})
+  target_include_directories(xenithium-test-${_xt} PRIVATE ${PROJECT_SOURCE_DIR}/xing41)
+endforeach()
+add_test(NAME xing41-arch COMMAND xenithium-test-xing41-arch config.json WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/xing41)
+add_test(NAME xing41-indexshare COMMAND xenithium-test-xing41-indexshare config.json WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/xing41)
+add_test(NAME xing41-vram-plan COMMAND xenithium-test-xing41-vram-plan config.json WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/xing41)
+add_test(NAME xing41-chat-template COMMAND xenithium-test-xing41-chat-template config.json chat_template.jinja WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/xing41)
+set_tests_properties(xing41-arch xing41-indexshare xing41-vram-plan xing41-chat-template PROPERTIES LABELS host TIMEOUT 60
+  ENVIRONMENT "BLINE_SYSFS=${CMAKE_BINARY_DIR}/empty-sysfs;ZE_AFFINITY_MASK=")
+find_program(XING41_PYTHON3 python3)
+if(XING41_PYTHON3)
+  execute_process(COMMAND ${XING41_PYTHON3} -c "import jinja2" RESULT_VARIABLE _xing41_jinja_rc OUTPUT_QUIET ERROR_QUIET)
+  if(_xing41_jinja_rc EQUAL 0)
+    add_test(NAME xing41-chat-template-py COMMAND ${XING41_PYTHON3} tests/check_chat_template.py .
+             WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/xing41)
+    set_tests_properties(xing41-chat-template-py PROPERTIES LABELS host TIMEOUT 60
+      ENVIRONMENT "BLINE_SYSFS=${CMAKE_BINARY_DIR}/empty-sysfs;ZE_AFFINITY_MASK=")
+  endif()
+endif()
+
 xenithium_test(hybrid-kv-host SOURCE test_hybrid_kv_host.cpp LIBS xenithium_model xenithium_util)
 target_include_directories(xenithium-test-hybrid-kv-host PRIVATE ${PROJECT_SOURCE_DIR}/include)
 

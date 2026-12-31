@@ -419,15 +419,15 @@ int main() {
       chk(!admission_paused && !graphs_frozen && chunk_run == chunk_max, tag + "GREEN explicitly clears pause/freeze/cap");
 
       chk(drive(vram_only(1400ull * kMiB)) == PressureLevel::yellow, tag + "escalates to YELLOW");
-      chk(!admission_paused && trims == 1, tag + "YELLOW trims prefix cache without pausing admission");
+      chk(!admission_paused && trims == 0, tag + "VRAM-only YELLOW does not trim host-RAM prefix cache or pause admission");
       chk(graphs_frozen == a.has_freeze_evict_graphs && evicts == (a.has_freeze_evict_graphs ? 1 : 0),
           tag + "YELLOW graph freeze/evict matches arch capability");
 
       chk(drive(vram_only(900ull * kMiB)) == PressureLevel::orange, tag + "escalates to ORANGE");
-      chk(!admission_paused && trims == 2, tag + "ORANGE keeps trimming without pausing admission");
+      chk(!admission_paused && trims == 0, tag + "VRAM-only ORANGE leaves host-RAM prefix cache untouched without pausing admission");
 
       chk(drive(vram_only(400ull * kMiB)) == PressureLevel::red, tag + "escalates to RED");
-      chk(admission_paused && trims == 3, tag + "RED pauses admission");
+      chk(admission_paused && trims == 0, tag + "VRAM-only RED pauses admission without trimming host-RAM prefix cache");
       chk(chunk_run == (a.has_runtime_chunk_cap ? chunk_max / 2 : chunk_max),
           tag + "RED chunk cap matches arch capability");
 
@@ -438,6 +438,16 @@ int main() {
       chk(drive(vram_only(8ull * kGiB)) == PressureLevel::green, tag + "recovers YELLOW -> GREEN");
       chk(!admission_paused && !graphs_frozen && chunk_run == chunk_max,
           tag + "final GREEN state leaves pause/freeze/cap cleared");
+
+      // Host-RAM pressure trims host-RAM prefix cache on YELLOW/ORANGE and pauses admission on RED
+      chk(drive(ram_only(5ull * kGiB)) == PressureLevel::yellow && !admission_paused && trims == 1,
+          tag + "RAM-only YELLOW trims host-RAM prefix cache without pausing admission");
+      chk(drive(ram_only(3ull * kGiB)) == PressureLevel::orange && !admission_paused && trims == 2,
+          tag + "RAM-only ORANGE keeps trimming without pausing admission");
+      chk(drive(ram_only(1ull * kGiB)) == PressureLevel::red && admission_paused && trims == 3,
+          tag + "RAM-only RED pauses admission and trims");
+      for (int i = 0; i < 3; ++i) (void)drive(ram_only(32ull * kGiB));
+      chk(gov.level() == PressureLevel::green && !admission_paused, tag + "RAM-only recovers to GREEN");
 
       // Missing VRAM (WSL2 / iGPU) must never false-trigger RED when host RAM is healthy
       MemorySnapshot no_vram;
@@ -536,6 +546,54 @@ int main() {
     check(set.vram_explicit && !settle_vram_thresholds(set, 1159ll * 1024 * 1024) &&
               set.thresholds.yellow_vram_bytes == 1400ull * kMiB,
           "a VRAM threshold set by hand is kept");
+  }
+
+  // ---- 18. split-axis ActionPlan: VRAM-only pressure never trims host-RAM prefix cache (issue #190) -----------
+  {
+    MemoryGovernor gov(nullptr, GovernorThresholds{});
+    // VRAM-only YELLOW (plenty of host RAM): freeze/evict GPU graphs, NEVER trim host-RAM prefix cache or mmap
+    check(gov.observe(both(1200ull * kMiB, 128ull * kGiB)) == PressureLevel::yellow, "VRAM-only 1200 MiB -> YELLOW");
+    check(gov.vram_level() == PressureLevel::yellow && gov.ram_level() == PressureLevel::green,
+          "split axes: vram=YELLOW, ram=GREEN");
+    check(gov.plan().freeze_secondary_graphs && gov.plan().evict_secondary_graphs &&
+              !gov.plan().trim_prefix_cache_to_spill && !gov.plan().fallback_mmap_to_pread,
+          "VRAM-only YELLOW freezes/evicts graphs without trimming host-RAM prefix cache");
+
+    // VRAM-only ORANGE: shrink hot experts & spill cold KV, STILL never trim host-RAM prefix cache or mmap
+    check(gov.observe(both(800ull * kMiB, 128ull * kGiB)) == PressureLevel::orange, "VRAM-only 800 MiB -> ORANGE");
+    check(gov.plan().shrink_hot_experts && gov.plan().spill_cold_kv &&
+              !gov.plan().trim_prefix_cache_to_spill && !gov.plan().fallback_mmap_to_pread,
+          "VRAM-only ORANGE leaves host-RAM prefix cache and mmap untouched");
+
+    // Recover VRAM to YELLOW (1280 MiB clears ORANGE+256 MiB margin)
+    check(gov.observe(both(1280ull * kMiB, 128ull * kGiB)) == PressureLevel::yellow, "VRAM recovers ORANGE -> YELLOW");
+    check(!gov.plan().trim_prefix_cache_to_spill, "still VRAM-only YELLOW -> trim_prefix_cache_to_spill stays false");
+
+    // Same combined level (YELLOW), but host RAM now ALSO dips to YELLOW -> plan MUST update immediately!
+    check(gov.observe(both(1280ull * kMiB, 5ull * kGiB)) == PressureLevel::yellow, "VRAM YELLOW + RAM 5 GiB -> YELLOW");
+    check(gov.vram_level() == PressureLevel::yellow && gov.ram_level() == PressureLevel::yellow,
+          "both axes now YELLOW");
+    check(gov.plan().trim_prefix_cache_to_spill && gov.plan().freeze_secondary_graphs,
+          "same-level RAM dip flips trim_prefix_cache_to_spill false -> true");
+
+    // Host RAM recovers above YELLOW + 512 MiB margin (6.5 GiB) while VRAM stays YELLOW -> trim turns off!
+    check(gov.observe(both(1280ull * kMiB, 7ull * kGiB)) == PressureLevel::yellow, "RAM recovers while VRAM stays YELLOW");
+    check(gov.ram_level() == PressureLevel::green && !gov.plan().trim_prefix_cache_to_spill,
+          "RAM recovery flips trim_prefix_cache_to_spill back to false while VRAM stays YELLOW");
+
+    // Host-RAM-only pressure (plenty of VRAM): trims prefix cache / mmap without freezing GPU graphs
+    MemoryGovernor gov_ram(nullptr, GovernorThresholds{});
+    check(gov_ram.observe(both(8ull * kGiB, 5ull * kGiB)) == PressureLevel::yellow, "RAM-only 5 GiB -> YELLOW");
+    check(gov_ram.plan().trim_prefix_cache_to_spill && !gov_ram.plan().freeze_secondary_graphs &&
+              !gov_ram.plan().evict_secondary_graphs && !gov_ram.plan().fallback_mmap_to_pread,
+          "RAM-only YELLOW trims prefix cache without freezing/evicting GPU graphs");
+    check(gov_ram.observe(both(8ull * kGiB, 3ull * kGiB)) == PressureLevel::orange, "RAM-only 3 GiB -> ORANGE");
+    check(gov_ram.plan().trim_prefix_cache_to_spill && gov_ram.plan().fallback_mmap_to_pread &&
+              !gov_ram.plan().shrink_hot_experts && !gov_ram.plan().spill_cold_kv,
+          "RAM-only ORANGE adds mmap->pread without shrinking VRAM experts");
+    check(gov_ram.observe(both(8ull * kGiB, 1ull * kGiB)) == PressureLevel::red, "RAM-only 1 GiB -> RED");
+    check(gov_ram.plan().pause_admission && gov_ram.plan().halve_prefill_chunk && gov_ram.plan().prefill_chunk_scale == 0.5,
+          "RAM-only RED still pauses admission and halves prefill chunk");
   }
 
   std::printf("\n%s (%d failure%s)\n", g_fail == 0 ? "ALL PASS" : "FAILURES", g_fail, g_fail == 1 ? "" : "s");

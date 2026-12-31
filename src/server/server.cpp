@@ -1527,6 +1527,7 @@ struct Server::Impl final : core::EventSink {
                       std::vector<std::string>& stops, ApiError& err) {
     const auto& model = engine.model();
     sp = model.default_sampling;
+    sp.script_filter = cfg.script_filter;
     double d;
     d = sp.temperature;
     if (!read_number(r, "temperature", d, err)) return false;
@@ -2089,6 +2090,12 @@ struct Server::Impl final : core::EventSink {
     core::SamplingParams& sp = p.sp;
     std::vector<std::string>& stops = p.stops;
     if (!parse_sampling(r, chat, prompt.size(), sp, stops, err)) return send_error(err);
+    if (sp.script_filter && sp.script_filter->mode() == text::ScriptFilterMode::Auto) {
+      std::string prompt_txt;
+      prompt_txt.reserve(prompt.size() * 4);
+      for (int32_t t : prompt) tok.decode_piece(t, prompt_txt, false);
+      sp.script_unlocked = text::script_prompt_unlocks_auto(prompt_txt);
+    }
     {  // the repetition stop; the server default covers chat requests only (vLLM B70-0010), a request's own field both
       std::string rerr;
       if (!repetition_for(chat ? cfg.repetition : RepetitionSpec{}, r, p.rep, rerr))
