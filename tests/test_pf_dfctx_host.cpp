@@ -139,6 +139,23 @@ void test_ring_rule() {
   std::printf("ring rule: %d (m, ring) pairs; ring sim: %d prompts' calls, %d ring states compared\n", checked, calls, ends);
   pass("ring rule (skip = m - ring) and the ring it leaves");
 }
+
+// pf_tail_first_row: where the last layer's work starts on a prompt call
+void test_tail_rule() {
+  for (int m = 1; m <= 8192; ++m) {
+    expect(q38::pf_tail_first_row(false, m, 7) == 0 && q38::pf_tail_first_row(false, m, -1) == 0, "tail rule: off runs every row");
+    const int more = q38::pf_tail_first_row(true, m, 0), last = q38::pf_tail_first_row(true, m, -1);
+    if (m < q38::kPfTailMinRows) {
+      expect(more == 0 && last == 0, "tail rule: a short call runs every row");
+      continue;
+    }
+    expect(more == m, "tail rule: more prompt follows, no row is read (m " + std::to_string(m) + ")");
+    expect(last % q38::kPfTailBatch == 0 && m - last >= q38::kPfTailRows && m - last < q38::kPfTailRows + q38::kPfTailBatch,
+           "tail rule: the prompt's end keeps its last 64..127 rows from a batch's first row (m " + std::to_string(m) + ")");
+    expect(last <= (m - 1) / 4 * 4, "tail rule: the head's slice is inside the kept rows");
+  }
+  pass("tail rule (the last layer's first row)");
+}
 }  // namespace
 
 int main() {
@@ -146,6 +163,7 @@ int main() {
   test_effective();
   test_keep();
   test_ring_rule();
+  test_tail_rule();
   std::printf(g_failures ? "FAILED: %d failure(s)\n" : "ALL PASS\n", g_failures);
   return g_failures ? 1 : 0;
 }

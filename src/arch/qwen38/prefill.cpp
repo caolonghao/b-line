@@ -307,6 +307,12 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
     if (nc_ == 2) ++pfx_stats_.owner_calls;
     if (R.moe_route_bf16) ++pfx_stats_.route_owner_calls;
   }
+  {  // one card with a full-attention last layer; not where something reads the last layer's every row
+    static const bool on = [] { const char *v = std::getenv("XEN_PF_SKIP_TAIL"); return !v || std::string(v) != "0"; }();
+    R.tail0 = pf_tail_first_row(on && nc_ == 1 && !mg && R.lanes.empty() && !on_rows && !pf_lp_ && !mtp_ && !calib_cap_ && !calib_hook_ && !pf_trace_ &&
+                                    cfg_.full_attention[cfg_.layers - 1] && m >= kPfGraphMaxRows,
+                                m, next_after);
+  }
   const int32_t *tk = R.tokens.data();
 
   // PLE rows of the whole chunk (host): made by pf_ple_rows when the PLE layer is next, so the host's table read runs
@@ -665,7 +671,7 @@ void Model::pf_split_wait() {
 }
 
 namespace {
-constexpr int kPfHcPartIgpu = 512;  // pf_mix_rows: the HC row part on an integrated GPU
+constexpr int kPfHcPart = 512;  // pf_mix_rows: the HC row part on an integrated GPU and on one card
 }  // namespace
 
 void Model::pf_mix_rows(int c, const bf16 *block, const k::HcWeights &w, bf16 *out) {
@@ -676,12 +682,13 @@ void Model::pf_mix_rows(int c, const bf16 *block, const k::HcWeights &w, bf16 *o
   if (!R.pend_seq || !block) {
     // The mixer in row parts (hc_mixer_rows_part: parts == one call, bit for bit), so each part's normed rows are still in cache
     // when its down GEMM reads them. Default: 512-row parts on an integrated GPU (Arc B390: the chunk's HC 368 -> 280 ms per 4,096
-    // rows, the 2,048-row down GEMM read its 32 MiB of normed rows back from memory at 5.5 TF/s), one call elsewhere.
+    // rows, the 2,048-row down GEMM read its 32 MiB of normed rows back from memory at 5.5 TF/s) and on one card (Arc Pro B60: 171 ->
+    // 110 ms per 4,096 rows), one call elsewhere.
     // XEN_PF_HC_PART=N overrides (0 = one call).
     static const int hc_part = [this] {
-      const char *v = util::env_value("XEN_PF_HC_PART");
-      if (v) return std::max(0, std::atoi(v));
-      return card_integrated(fab_.ze_device(0)) ? kPfHcPartIgpu : 0;
+      const char *v = std::getenv("XEN_PF_HC_PART");  // (not env_value: "0" is a setting here, one call)
+      if (v && *v) return std::max(0, std::atoi(v));
+      return nc_ == 1 || card_integrated(fab_.ze_device(0)) ? kPfHcPart : 0;
     }();
     if (hc_part > 0 && R.m > hc_part) {
       for (int r0 = 0; r0 < R.m; r0 += hc_part) k::hc_mixer_rows_part(q, hs_.shape, r0, std::min(R.m, r0 + hc_part), st, block, w, K.pf.hc, out);
@@ -1566,6 +1573,7 @@ void Model::pf_layers(int count) {
         qrs.pair_parity = pf_kv_parity_;
         k::QsaShape qsh = qs_.shape_of(c);
         if (R.mrope_rows) qsh.rope_rows = K.pf.rope_rows;
+        qrs.out_from = l + 1 == L ? R.tail0 : 0;
         sent[c] = k::qsa_rows(fab_.compute(c), qsh, m, K.pf.xa, qs_.w[c][l], K.qc[static_cast<size_t>(l)], K.rope, K.pf.words, k::kSegRec, pos0, K.qsc,
                     qrs, wire_of(pw), pf_pair_parity_, K.pf.ya, R.qsa_bound).send;
       }
@@ -1577,9 +1585,20 @@ void Model::pf_layers(int count) {
     }
     pf_mark(cfg_.full_attention[l] ? 2 : 5);
     pf_tr("L" + std::to_string(l) + (cfg_.full_attention[l] ? ".qsa.ya" : ".gdn.ya"), cards_[0]->pf.ya, H);
+    // the last layer's rows nobody reads end here (R.tail0; one card)
+    const int tail0 = l + 1 == L ? R.tail0 : 0;
+    if (tail0 >= m) {  // (the state indices end where a full call leaves them: the decode graphs start from them)
+      for (int c = 0; c < nc_; ++c) k::hc_mixer_rows_flip(cs[static_cast<size_t>(c)], hs_.mlp[c][l]);
+      continue;
+    }
     // MLP mixer over the chunk, then the MoE per 4-row slice (decode kernels)
     for (int c = 0; c < nc_; ++c) {
       Card &K = *cards_[static_cast<size_t>(c)];
+      if (tail0 > 0) {
+        k::hc_mixer_rows_part(fab_.compute(c), hs_.shape, tail0, m, cs[static_cast<size_t>(c)], K.pf.ya, hs_.mlp[c][l], K.pf.hc, K.pf.xm);
+        k::hc_mixer_rows_flip(cs[static_cast<size_t>(c)], hs_.mlp[c][l]);
+        continue;
+      }
       pf_mix_rows(c, K.pf.ya, hs_.mlp[c][l], K.pf.xm);
     }
     pf_mark(0);
@@ -1615,7 +1634,8 @@ void Model::pf_layers(int count) {
         // XEN_PF_SHARED_OWN: the split sum adds the shared term on each row's owner only (pf_split_sum ->
         // pair_split_finish reads PairSplitAdd at the owner's rows), so the shared expert runs on the own rows only
         mw.shared_own_rows = shared_own;
-        const auto me = k::moe_rows(fab_.compute(c), ms_.shape_of(c), m, K.pf.xm, w, K.pf.moe, wire_of(mw), pf_moe_parity_, K.pf.ym, opt_.prefill_moe_a8);
+        const size_t at = static_cast<size_t>(tail0) * H;
+        const auto me = k::moe_rows(fab_.compute(c), ms_.shape_of(c), m - tail0, K.pf.xm + at, w, K.pf.moe, wire_of(mw), pf_moe_parity_, K.pf.ym + at, opt_.prefill_moe_a8);
         if (prof || pf_dprof()) (c == 0 ? R.moe_ev : R.moe_ev1).push_back(me);
         sent[c] = me.send;
       }
@@ -1634,7 +1654,7 @@ void Model::pf_layers(int count) {
         calib_capture_moe(l, m);
       }
     } else {
-    for (int s = 0; s < slices; ++s) {
+    for (int s = tail0 / 4; s < slices; ++s) {
       const int rows = slice_rows(s);
       for (int c = 0; c < nc_; ++c) {
         auto &q = fab_.compute(c);

@@ -1860,6 +1860,9 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   static_assert(kQsaRowsBatch % kM == 0, "batches start on a 4-row slice");
   if (qsa_kv_scaled(s.kv) && (!c.ks || !c.vs)) throw std::invalid_argument("qsa_rows: 8-bit KV needs scale pools");
   check_pair(s, rs.pend, rs.pair, m, "qsa_rows");
+  const int out_from = rs.out_from;
+  if (out_from < 0 || out_from > m || (out_from > 0 && (s.cards != 1 || group || rs.between || s.kv_ways() > 1 || (out_from < m && out_from % kQsaRowsBatch))))
+    throw std::invalid_argument("qsa_rows: out_from (one card, one member, a 64-row batch's first row)");
   QsaEvents e;
   // one launch when both bodies pair (m <= 16: direct qkv + one-tile idx; the same bits)
   e.idx = pf_dense_pair(q, m, w.qkv, x, s.hidden, PfOut{rs.y, nullptr, w.qkv.n}, w.idx, x, s.hidden, PfOut{rs.yi, nullptr, w.idx.n}, true, nullptr,
@@ -1959,7 +1962,7 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   const bool whole = split && tpw != 1;
   // (attention batch: rs.part_rows rows at the 8-tile tiling without the split, the selects of its 64-row batches first)
   const int ba = tpw != 1 && !split && rs.part_rows > kQsaRowsBatch ? rs.part_rows / kQsaRowsBatch * kQsaRowsBatch : kQsaRowsBatch;
-  for (int b = 0; b < m; b += ba) {
+  for (int b = out_from; b < m; b += ba) {
     const int rows = std::min(ba, m - b);
     const SegW pos{words + static_cast<size_t>(b / kM) * word_stride, rec_stride, 0};  // == pos0 + b
     if (!owner)
@@ -1978,6 +1981,14 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     e.attn = traced(QsaStage::attention, attn_kv(q, s, m, c, all, u, kQsaSplitPfTiles));
   }
   }  // the member loop
+  if (out_from > 0) {
+    if (out_from == m) return e;
+    const int rn = m - out_from;
+    float *part = rs.partial + static_cast<size_t>(out_from) * s.hidden;
+    e.o = traced(QsaStage::out, pf_dense(q, rn, w.o, rs.attn + static_cast<size_t>(out_from) * s.o_k(), s.o_k(), PfOut{part, nullptr, s.hidden}, rs.a8.on()));
+    e.reduce = traced(QsaStage::out, pair_reduce_rows(q, rn, s.hidden, part, wire, wire_parity, out + static_cast<size_t>(out_from) * s.hidden));
+    return e;
+  }
   // the split: one combine of the pair's states over the call's rows
   if (split) e.merge = traced(QsaStage::attention, pair_combine(q, s, m, w.qkv.n, rs.y, rs.pend, rs.pair, rs.pair_parity, rs.attn));
   if (wire && wire->split && wire->send) {
